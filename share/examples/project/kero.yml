@@ -1,0 +1,47 @@
+# kero.yml
+# ===========================================
+# Manifesto del proyecto para kero.sh
+# Define dependencias Git con control semántico de versiones.
+
+name: "mi-proyecto"
+version: "1.0.0"
+description: "Ejemplo de proyecto gestionado por kero.sh"
+author: "Carlos Herrera <carlosa.herrerac@latam.com>"
+license: "MIT"
+
+install_path: "./vendor"
+
+dependencies:
+  - name: "carlosa-herrera/shell-helpers"
+    version: "^1.2"
+    source: "github"
+  
+  - name: "gitlab.com/latamairlines/devops/bash-utils"
+    version: "~2.0"
+    source: "gitlab"
+  
+  - name: "carlosa-herrera/bash-logger"
+    version: "dev-main"
+    source: "github"
+  
+  - name: "carlosa-herrera/string-tools"
+    version: "1.0.3"
+    source: "github"
+  
+  - name: "./local/my-functions"
+    version: "*"
+    source: "local"
+
+scripts:
+  test: "./scripts/test.sh"
+  build: "./scripts/build.sh"
+
+env:
+  APP_ENV: "dev"
+  DEBUG: "true"
+
+hooks:
+  postinstall: "./scripts/setup.sh"
+
+repository: "https://github.com/carlosa-herrera/mi-proyecto"
+homepage: "https://kero.sh"

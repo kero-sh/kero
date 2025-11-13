@@ -1,0 +1,2167 @@
+#!/usr/bin/env bash
+# kero.sh - Package manager for Bash
+# Compatible with bash 4+ and zsh
+
+set -euo pipefail
+
+# ===========================================================
+# Global variables
+# ===========================================================
+
+KERO_VERSION="0.1.0"
+KERO_HOME="${KERO_HOME:-$HOME/.kero}"
+
+# GNU Filesystem Hierarchy Standard directories
+KERO_BIN_DIR="$KERO_HOME/bin"
+KERO_LIB_DIR="$KERO_HOME/lib"
+KERO_VENDOR_DIR="$KERO_HOME/lib/vendor"
+KERO_SHARE_DIR="$KERO_HOME/share"
+KERO_ETC_DIR="$KERO_HOME/etc"
+KERO_VAR_DIR="$KERO_HOME/var"
+KERO_MAN_DIR="$KERO_HOME/man"
+
+KERO_MANIFEST="${KERO_MANIFEST:-}"
+KERO_LOCKFILE="${KERO_LOCKFILE:-kero.lock}"
+
+# Colores ANSI
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+MAGENTA='\033[0;35m'
+CYAN='\033[0;36m'
+NC='\033[0m' # No Color
+BOLD='\033[1m'
+
+# ===========================================================
+# Funciones de logging
+# ===========================================================
+
+log_info() {
+    echo -e "${BLUE}ℹ${NC} $*" >&2
+}
+
+log_success() {
+    echo -e "${GREEN}✅${NC} $*" >&2
+}
+
+log_warn() {
+    echo -e "${YELLOW}⚠${NC} $*" >&2
+}
+
+log_error() {
+    echo -e "${RED}❌${NC} $*" >&2
+}
+
+log_step() {
+    echo -e "${CYAN}→${NC} $*" >&2
+}
+
+# ===========================================================
+# Logo ASCII
+# ===========================================================
+
+show_logo() {
+    cat << 'EOF'
+  _  __           _        
+ | |/ /___ _ _ __| |_ ___  
+ | ' </ -_) '_/ _| ' \/ -_) 
+ |_|\_\___|_| \__|_||_\___| 
+                            
+EOF
+}
+
+# ===========================================================
+# Utilidades
+# ===========================================================
+
+find_manifest() {
+    local dir="${1:-.}"
+    local manifest
+    
+    # Search for kero.yml or .kerorc from current directory upwards
+    while [[ "$dir" != "/" ]]; do
+        if [[ -f "$dir/kero.yml" ]]; then
+            echo "$dir/kero.yml"
+            return 0
+        fi
+        if [[ -f "$dir/.kerorc" ]]; then
+            echo "$dir/.kerorc"
+            return 0
+        fi
+        dir=$(dirname "$dir")
+    done
+    
+    return 1
+}
+
+get_yaml_value() {
+    local key="$1"
+    local file="${2:-$KERO_MANIFEST}"
+    
+    if [[ ! -f "$file" ]]; then
+        return 1
+    fi
+    
+    # Extract simple value (line: key: "value")
+    awk -F': ' "/^${key}:/ {gsub(/^[\"'\'' ]+|[\"'\'' ]+\$/, \"\", \$2); print \$2; exit}" "$file" 2>/dev/null || echo ""
+}
+
+get_yaml_section() {
+    local section="$1"
+    local file="${2:-$KERO_MANIFEST}"
+    local in_section=0
+    local indent=""
+    
+    if [[ ! -f "$file" ]]; then
+        return 1
+    fi
+    
+    # Detect section indentation
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^[[:space:]]*"${section}:" ]]; then
+            indent=$(echo "$line" | sed 's/[^ ].*//')
+            in_section=1
+            echo "$line"
+            continue
+        fi
+        
+        if [[ $in_section -eq 1 ]]; then
+            # If we find a line at the same or less indentation that is not part of the section, exit
+            if [[ "$line" =~ ^[[:space:]]*[^[:space:]#-] ]] && [[ ! "$line" =~ ^"${indent}"[[:space:]] ]]; then
+                break
+            fi
+            # If the line is more indented or is part of the list, include it
+            if [[ "$line" =~ ^"${indent}"[[:space:]] ]] || [[ "$line" =~ ^[[:space:]]*"-" ]]; then
+                echo "$line"
+            else
+                break
+            fi
+        fi
+    done < "$file"
+}
+
+parse_dependencies() {
+    local file="${1:-$KERO_MANIFEST}"
+    local section="${2:-dependencies}"
+    local in_deps=0
+    local indent=""
+    
+    if [[ ! -f "$file" ]]; then
+        return 1
+    fi
+    
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^[[:space:]]*"${section}:" ]]; then
+            indent=$(echo "$line" | sed 's/[^ ].*//')
+            in_deps=1
+            continue
+        fi
+        
+        if [[ $in_deps -eq 1 ]]; then
+            # If we find another section at the same level, exit
+            if [[ "$line" =~ ^[[:space:]]*[^[:space:]#-] ]] && [[ ! "$line" =~ ^"${indent}"[[:space:]] ]]; then
+                break
+            fi
+            
+            # Parse dependency entry
+            if [[ "$line" =~ ^[[:space:]]*"-" ]]; then
+                echo "$line"
+            elif [[ "$line" =~ ^"${indent}"[[:space:]]+name: ]]; then
+                echo "$line"
+            elif [[ "$line" =~ ^"${indent}"[[:space:]]+version: ]]; then
+                echo "$line"
+            elif [[ "$line" =~ ^"${indent}"[[:space:]]+source: ]]; then
+                echo "$line"
+            fi
+        fi
+    done < "$file"
+}
+
+# Parse replace section
+parse_replace() {
+    local file="${1:-$KERO_MANIFEST}"
+    local in_replace=0
+    local indent=""
+    
+    if [[ ! -f "$file" ]]; then
+        return 1
+    fi
+    
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^[[:space:]]*"replace:" ]]; then
+            indent=$(echo "$line" | sed 's/[^ ].*//')
+            in_replace=1
+            continue
+        fi
+        
+        if [[ $in_replace -eq 1 ]]; then
+            if [[ "$line" =~ ^[[:space:]]*[^[:space:]#-] ]] && [[ ! "$line" =~ ^"${indent}"[[:space:]] ]]; then
+                break
+            fi
+            
+            if [[ "$line" =~ ^"${indent}"[[:space:]]+[^:]+: ]]; then
+                echo "$line"
+            fi
+        fi
+    done < "$file"
+}
+
+# Parse constraint section
+parse_constraint() {
+    local file="${1:-$KERO_MANIFEST}"
+    local in_constraint=0
+    local indent=""
+    
+    if [[ ! -f "$file" ]]; then
+        return 1
+    fi
+    
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^[[:space:]]*"constraint:" ]]; then
+            indent=$(echo "$line" | sed 's/[^ ].*//')
+            in_constraint=1
+            continue
+        fi
+        
+        if [[ $in_constraint -eq 1 ]]; then
+            if [[ "$line" =~ ^[[:space:]]*[^[:space:]#-] ]] && [[ ! "$line" =~ ^"${indent}"[[:space:]] ]]; then
+                break
+            fi
+            
+            if [[ "$line" =~ ^"${indent}"[[:space:]]+[^:]+: ]]; then
+                echo "$line"
+            fi
+        fi
+    done < "$file"
+}
+
+# Check constraints
+check_constraints() {
+    local package_name="$1"
+    local install_path="$2"
+    local manifest_file="${3:-$KERO_MANIFEST}"
+    
+    if [[ ! -f "$manifest_file" ]]; then
+        return 0
+    fi
+    
+    # Parse constraint section
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^[[:space:]]*([^:]+):[[:space:]]*(.+)$ ]]; then
+            local constrained="${BASH_REMATCH[1]}"
+            constrained=$(echo "$constrained" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            local conflicts="${BASH_REMATCH[2]}"
+            conflicts=$(echo "$conflicts" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//')
+            
+            # Check if package conflicts with installed packages
+            if [[ "$constrained" == "$package_name" ]] || [[ "$conflicts" == "$package_name" ]]; then
+                local other_package=""
+                if [[ "$constrained" == "$package_name" ]]; then
+                    other_package="$conflicts"
+                else
+                    other_package="$constrained"
+                fi
+                
+                local other_path="$install_path/$(normalize_vendor_path "$other_package")"
+                if [[ -d "$other_path" ]]; then
+                    log_error "Constraint violation: $package_name cannot coexist with $other_package"
+                    log_error "Please remove $other_package manually before installing $package_name"
+                    return 1
+                fi
+            fi
+        fi
+    done < <(parse_constraint "$manifest_file")
+    
+    return 0
+}
+
+get_install_path() {
+    local path=$(get_yaml_value "install_path" "$KERO_MANIFEST")
+    echo "${path:-./vendor}"
+}
+
+# ===========================================================
+# Dependency management
+# ===========================================================
+
+normalize_vendor_path() {
+    local name="$1"
+    # Convert name to vendor/package format
+    # github.com/user/repo -> user/repo
+    # gitlab.com/user/repo -> user/repo
+    # ./local/path -> local/path
+    # user/repo -> user/repo
+    
+    name=$(echo "$name" | sed 's|^https\?://||' | sed 's|^github\.com/||' | sed 's|^gitlab\.com/||' | sed 's|^\./||' | sed 's|\.git$||')
+    echo "$name"
+}
+
+get_vendor_path() {
+    local name="$1"
+    local install_path=$(get_install_path)
+    local normalized=$(normalize_vendor_path "$name")
+    echo "$install_path/$normalized"
+}
+
+check_dependency_exists() {
+    local vendor_path="$1"
+    [[ -d "$vendor_path" ]]
+}
+
+resolve_version() {
+    local constraint="$1"
+    local repo_url="$2"
+    
+    # If exact, return it
+    if [[ ! "$constraint" =~ [\^~] ]]; then
+        echo "$constraint"
+        return 0
+    fi
+    
+    # For ^ and ~, we would need to list git tags
+    # For now, return the constraint and it will be handled in download
+    echo "$constraint"
+}
+
+download_github() {
+    local name="$1"
+    local version="$2"
+    local vendor_path="$3"
+    
+    log_step "Downloading from GitHub: $name"
+    
+    local repo_url="https://github.com/$name.git"
+    local target_dir="$vendor_path"
+    
+    # Create parent directory if it doesn't exist
+    mkdir -p "$(dirname "$target_dir")"
+    
+    if [[ -d "$target_dir" ]]; then
+        log_warn "Dependency already exists at $target_dir"
+        if [[ "$version" != "*" ]] && [[ "$version" != "dev-main" ]] && [[ ! "$version" =~ [\^~] ]]; then
+            cd "$target_dir"
+            git fetch --tags >/dev/null 2>&1 || true
+            git checkout "$version" >/dev/null 2>&1 || log_warn "Could not switch to version $version"
+            cd - >/dev/null
+        fi
+        return 0
+    fi
+    
+    # Verify repository access before cloning
+    if ! verify_repo_access "$repo_url" "github"; then
+        log_error "Cannot access repository: $repo_url"
+        return 1
+    fi
+    
+    # Clone repo
+    if command -v git >/dev/null 2>&1; then
+        # Use credentials if available
+        local credentials=$(get_credentials "github.com")
+        if [[ -n "$credentials" ]]; then
+            if [[ "$credentials" =~ : ]]; then
+                # Username:password
+                local username="${credentials%%:*}"
+                local password="${credentials#*:}"
+                repo_url="https://${username}:${password}@github.com/$name.git"
+            else
+                # Token
+                repo_url="https://${credentials}@github.com/$name.git"
+            fi
+        fi
+        
+        git clone "$repo_url" "$target_dir" >/dev/null 2>&1 || {
+            log_error "Error cloning $repo_url"
+            return 1
+        }
+        
+        # Switch to specific version if not dev-main or *
+        if [[ "$version" != "*" ]] && [[ "$version" != "dev-main" ]] && [[ ! "$version" =~ [\^~] ]]; then
+            cd "$target_dir"
+            git checkout "$version" >/dev/null 2>&1 || log_warn "Version $version not found, using main/master"
+            cd - >/dev/null
+        fi
+        
+        log_success "Downloaded: $name"
+    else
+        log_error "git is not available"
+        return 1
+    fi
+}
+
+download_gitlab() {
+    local name="$1"
+    local version="$2"
+    local vendor_path="$3"
+    
+    log_step "Downloading from GitLab: $name"
+    
+    local repo_url="https://gitlab.com/$name.git"
+    local target_dir="$vendor_path"
+    
+    mkdir -p "$(dirname "$target_dir")"
+    
+    if [[ -d "$target_dir" ]]; then
+        log_warn "Dependency already exists at $target_dir"
+        if [[ "$version" != "*" ]] && [[ "$version" != "dev-main" ]] && [[ ! "$version" =~ [\^~] ]]; then
+            cd "$target_dir"
+            git fetch --tags >/dev/null 2>&1 || true
+            git checkout "$version" >/dev/null 2>&1 || log_warn "Could not switch to version $version"
+            cd - >/dev/null
+        fi
+        return 0
+    fi
+    
+    # Verify repository access before cloning
+    if ! verify_repo_access "$repo_url" "gitlab"; then
+        log_error "Cannot access repository: $repo_url"
+        return 1
+    fi
+    
+    if command -v git >/dev/null 2>&1; then
+        # Use credentials if available
+        local credentials=$(get_credentials "gitlab.com")
+        if [[ -n "$credentials" ]]; then
+            if [[ "$credentials" =~ : ]]; then
+                # Username:password
+                local username="${credentials%%:*}"
+                local password="${credentials#*:}"
+                repo_url="https://${username}:${password}@gitlab.com/$name.git"
+            else
+                # Token
+                repo_url="https://oauth2:${credentials}@gitlab.com/$name.git"
+            fi
+        fi
+        
+        git clone "$repo_url" "$target_dir" >/dev/null 2>&1 || {
+            log_error "Error cloning $repo_url"
+            return 1
+        }
+        
+        if [[ "$version" != "*" ]] && [[ "$version" != "dev-main" ]] && [[ ! "$version" =~ [\^~] ]]; then
+            cd "$target_dir"
+            git checkout "$version" >/dev/null 2>&1 || log_warn "Version $version not found, using main/master"
+            cd - >/dev/null
+        fi
+        
+        log_success "Downloaded: $name"
+    else
+        log_error "git is not available"
+        return 1
+    fi
+}
+
+download_local() {
+    local path="$1"
+    local vendor_path="$2"
+    
+    log_step "Copying from local path: $path"
+    
+    if [[ ! -d "$path" ]]; then
+        log_error "Local path does not exist: $path"
+        return 1
+    fi
+    
+    mkdir -p "$(dirname "$vendor_path")"
+    
+    if [[ -d "$vendor_path" ]]; then
+        log_warn "Dependency already exists at $vendor_path"
+        return 0
+    fi
+    
+    cp -r "$path" "$vendor_path" || {
+        log_error "Error copying $path"
+        return 1
+    }
+    
+    log_success "Copied: $path"
+}
+
+download_dependency() {
+    local name="$1"
+    local version="${2:-*}"
+    local source="${3:-github}"
+    local install_path="${4:-}"
+    
+    # Si no se proporciona install_path, obtenerlo del manifest
+    if [[ -z "$install_path" ]]; then
+        install_path=$(get_install_path)
+    fi
+    
+    local vendor_path="$install_path/$(normalize_vendor_path "$name")"
+    
+    # Validate that it doesn't already exist (avoid duplicates)
+    if check_dependency_exists "$vendor_path"; then
+        log_info "Dependency already exists: $vendor_path"
+        return 0
+    fi
+    
+    case "$source" in
+        github)
+            download_github "$name" "$version" "$vendor_path"
+            ;;
+        gitlab)
+            download_gitlab "$name" "$version" "$vendor_path"
+            ;;
+        local)
+            download_local "$name" "$vendor_path"
+            ;;
+        *)
+            log_error "Unknown source: $source"
+            return 1
+            ;;
+    esac
+}
+
+# Load dependencies recursively from a manifest
+load_dependencies_recursive() {
+    local manifest_file="$1"
+    local base_install_path="${2:-}"
+    
+    if [[ ! -f "$manifest_file" ]]; then
+        return 0
+    fi
+    
+    # Determine install_path: use manifest's or the provided base
+    local manifest_install_path=$(get_yaml_value "install_path" "$manifest_file")
+    manifest_install_path="${manifest_install_path:-./vendor}"
+    
+    # If base_install_path is provided, use it (for dependencies of dependencies)
+    local install_path="$manifest_install_path"
+    if [[ -n "$base_install_path" ]]; then
+        install_path="$base_install_path"
+    fi
+    
+    # Parse dependencies from manifest
+    local current_name=""
+    local current_version=""
+    local current_source=""
+    
+    while IFS= read -r line; do
+        line=$(echo "$line" | sed 's/^[[:space:]]*//')
+        
+        if [[ "$line" =~ ^"-" ]]; then
+            # Process previous dependency if exists
+            if [[ -n "$current_name" ]] && [[ -n "$current_source" ]]; then
+                local vendor_path="$install_path/$(normalize_vendor_path "$current_name")"
+                
+                # If it doesn't exist, download using base install_path
+                if [[ ! -d "$vendor_path" ]]; then
+                    download_dependency "$current_name" "${current_version:-*}" "$current_source" "$install_path"
+                    
+                    # Find manifest in downloaded dependency and load recursively
+                    # Use same base install_path to maintain flat structure
+                    local dep_manifest=$(find_manifest "$vendor_path")
+                    if [[ -f "$dep_manifest" ]]; then
+                        load_dependencies_recursive "$dep_manifest" "$install_path"
+                    fi
+                fi
+            fi
+            
+            # New dependency
+            current_name=""
+            current_version=""
+            current_source=""
+        elif [[ "$line" =~ ^name:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^name:[[:space:]]*(.+)$ ]]; then
+            current_name="${BASH_REMATCH[1]}"
+            current_name=$(echo "$current_name" | sed 's/^"//;s/"$//')
+        elif [[ "$line" =~ ^version:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^version:[[:space:]]*(.+)$ ]]; then
+            current_version="${BASH_REMATCH[1]}"
+            current_version=$(echo "$current_version" | sed 's/^"//;s/"$//')
+        elif [[ "$line" =~ ^source:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^source:[[:space:]]*(.+)$ ]]; then
+            current_source="${BASH_REMATCH[1]}"
+            current_source=$(echo "$current_source" | sed 's/^"//;s/"$//')
+        fi
+    done < <(parse_dependencies "$manifest_file")
+    
+    # Process last dependency if exists
+    if [[ -n "$current_name" ]] && [[ -n "$current_source" ]]; then
+        local vendor_path="$install_path/$(normalize_vendor_path "$current_name")"
+        
+        if [[ ! -d "$vendor_path" ]]; then
+            download_dependency "$current_name" "${current_version:-*}" "$current_source" "$install_path"
+            
+            local dep_manifest=$(find_manifest "$vendor_path")
+            if [[ -f "$dep_manifest" ]]; then
+                load_dependencies_recursive "$dep_manifest" "$install_path"
+            fi
+        fi
+    fi
+}
+
+# ===========================================================
+# Additional utility functions
+# ===========================================================
+
+# Calculate MD5SUM of a directory
+calculate_dir_md5() {
+    local dir="$1"
+    if [[ ! -d "$dir" ]]; then
+        return 1
+    fi
+    
+    # Find all files, sort them, and calculate MD5 of their contents
+    find "$dir" -type f -exec md5sum {} \; 2>/dev/null | sort -k 2 | md5sum | awk '{print $1}'
+}
+
+# Get server fingerprint (SSH or SSL certificate)
+get_server_fingerprint() {
+    local hostname="$1"
+    local port="${2:-22}"
+    
+    # Try SSH fingerprint first
+    if command -v ssh-keyscan >/dev/null 2>&1; then
+        local ssh_fp=$(ssh-keyscan -p "$port" "$hostname" 2>/dev/null | ssh-keygen -lf - 2>/dev/null | awk '{print $2}')
+        if [[ -n "$ssh_fp" ]]; then
+            echo "$ssh_fp"
+            return 0
+        fi
+    fi
+    
+    # Try SSL certificate fingerprint
+    if command -v openssl >/dev/null 2>&1; then
+        local ssl_fp=$(echo | openssl s_client -connect "$hostname:443" -servername "$hostname" 2>/dev/null | openssl x509 -fingerprint -noout -sha256 2>/dev/null | cut -d= -f2)
+        if [[ -n "$ssl_fp" ]]; then
+            echo "$ssl_fp"
+            return 0
+        fi
+    fi
+    
+    return 1
+}
+
+# Verify server fingerprint against stored value
+verify_server_fingerprint() {
+    local hostname="$1"
+    local stored_fp="$2"
+    local current_fp=$(get_server_fingerprint "$hostname")
+    
+    if [[ -z "$current_fp" ]]; then
+        log_warn "Could not retrieve fingerprint for $hostname"
+        return 2
+    fi
+    
+    if [[ "$current_fp" != "$stored_fp" ]]; then
+        log_warn "Server fingerprint changed for $hostname!"
+        log_warn "Stored: $stored_fp"
+        log_warn "Current: $current_fp"
+        log_warn "This could indicate a MITM attack. Please verify manually."
+        return 1
+    fi
+    
+    return 0
+}
+
+# Validate platform requirements
+validate_platform() {
+    local manifest_file="${1:-$KERO_MANIFEST}"
+    
+    if [[ ! -f "$manifest_file" ]]; then
+        return 0
+    fi
+    
+    # Parse platform section
+    local in_platform=0
+    local bash_req=""
+    local zsh_req=""
+    
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^platform: ]]; then
+            in_platform=1
+            continue
+        fi
+        
+        if [[ $in_platform -eq 1 ]]; then
+            if [[ "$line" =~ bash:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ bash:[[:space:]]*(.+)$ ]]; then
+                bash_req="${BASH_REMATCH[1]}"
+                bash_req=$(echo "$bash_req" | sed 's/^"//;s/"$//')
+            elif [[ "$line" =~ zsh:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ zsh:[[:space:]]*(.+)$ ]]; then
+                zsh_req="${BASH_REMATCH[1]}"
+                zsh_req=$(echo "$zsh_req" | sed 's/^"//;s/"$//')
+            elif [[ ! "$line" =~ ^[[:space:]] ]] && [[ -n "$line" ]]; then
+                break
+            fi
+        fi
+    done < "$manifest_file"
+    
+    # Check current shell version
+    local current_shell="${SHELL##*/}"
+    local current_version=""
+    
+    if [[ "$current_shell" == "bash" ]]; then
+        current_version="${BASH_VERSION%%.*}"
+        if [[ -n "$bash_req" ]] && [[ "$bash_req" =~ \>=[[:space:]]*([0-9]+) ]]; then
+            local min_version="${BASH_REMATCH[1]}"
+            if [[ "$current_version" -lt "$min_version" ]]; then
+                log_error "Bash version $current_version is below required $min_version"
+                return 1
+            fi
+        fi
+    elif [[ "$current_shell" == "zsh" ]]; then
+        current_version="${ZSH_VERSION%%.*}"
+        if [[ -n "$zsh_req" ]] && [[ "$zsh_req" =~ \>=[[:space:]]*([0-9]+) ]]; then
+            local min_version="${BASH_REMATCH[1]}"
+            if [[ "$current_version" -lt "$min_version" ]]; then
+                log_error "Zsh version $current_version is below required $min_version"
+                return 1
+            fi
+        fi
+    fi
+    
+    return 0
+}
+
+# Check for updates
+check_for_updates() {
+    if [[ "${KERO_NO_UPDATE_CHECK:-}" == "1" ]]; then
+        return 0
+    fi
+    
+    local cache_file="$KERO_VAR_DIR/.last_update_check"
+    mkdir -p "$KERO_VAR_DIR"
+    local now=$(date +%s)
+    local last_check=0
+    
+    if [[ -f "$cache_file" ]]; then
+        last_check=$(cat "$cache_file" 2>/dev/null || echo "0")
+    fi
+    
+    # Check once per day
+    if [[ $((now - last_check)) -lt 86400 ]]; then
+        return 0
+    fi
+    
+    # Try to fetch latest version
+    local latest_version=""
+    if command -v curl >/dev/null 2>&1; then
+        latest_version=$(curl -fsSL https://raw.githubusercontent.com/carlosa-herrera/kero.sh/main/VERSION 2>/dev/null || echo "")
+    elif command -v wget >/dev/null 2>&1; then
+        latest_version=$(wget -qO- https://raw.githubusercontent.com/carlosa-herrera/kero.sh/main/VERSION 2>/dev/null || echo "")
+    fi
+    
+    if [[ -n "$latest_version" ]] && [[ "$latest_version" != "$KERO_VERSION" ]]; then
+        log_info "A new version of kero.sh is available: $latest_version"
+        log_info "Current version: $KERO_VERSION"
+        log_info "Update with: curl -fsSL https://kero.sh/install | bash"
+    fi
+    
+    echo "$now" > "$cache_file" 2>/dev/null || true
+}
+
+# Get update command based on installation method
+get_update_command() {
+    # Check if installed via package manager
+    if command -v brew >/dev/null 2>&1 && brew list kero >/dev/null 2>&1; then
+        echo "brew upgrade kero"
+        return 0
+    fi
+    
+    # Default: curl install script
+    echo "curl -fsSL https://kero.sh/install | bash"
+}
+
+# Get credentials for a repository
+get_credentials() {
+    local hostname="$1"
+    local credentials_file="$KERO_ETC_DIR/credentials"
+    mkdir -p "$KERO_ETC_DIR"
+    
+    if [[ -f "$credentials_file" ]]; then
+        grep "^${hostname}:" "$credentials_file" 2>/dev/null | cut -d: -f2-
+    fi
+}
+
+# Save credentials
+save_credentials() {
+    local hostname="$1"
+    local credentials="$2"
+    local credentials_file="$KERO_ETC_DIR/credentials"
+    
+    mkdir -p "$KERO_ETC_DIR"
+    
+    # Remove existing entry (use var/ for temp files)
+    if [[ -f "$credentials_file" ]]; then
+        local temp_file="$KERO_VAR_DIR/.credentials.tmp"
+        mkdir -p "$KERO_VAR_DIR"
+        grep -v "^${hostname}:" "$credentials_file" > "$temp_file" 2>/dev/null || true
+        mv "$temp_file" "$credentials_file" 2>/dev/null || true
+    fi
+    
+    # Add new entry
+    echo "${hostname}:${credentials}" >> "$credentials_file"
+    
+    log_warn "Credentials saved to $credentials_file (plain text)"
+    log_warn "Please ensure this file is properly secured"
+}
+
+# Verify repository access
+verify_repo_access() {
+    local repo_url="$1"
+    local source="$2"
+    
+    # Extract hostname
+    local hostname=""
+    if [[ "$repo_url" =~ github\.com ]]; then
+        hostname="github.com"
+    elif [[ "$repo_url" =~ gitlab\.com ]]; then
+        hostname="gitlab.com"
+    else
+        # Try to extract from URL
+        hostname=$(echo "$repo_url" | sed 's|^https\?://||' | sed 's|/.*||')
+    fi
+    
+    # Try with system credentials first (SSH keys, git config)
+    if command -v git >/dev/null 2>&1; then
+        # Try git ls-remote to check access
+        if git ls-remote "$repo_url" >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    
+    # If access failed, request credentials
+    log_warn "Cannot access repository: $repo_url"
+    log_info "Please provide credentials (will be stored in plain text)"
+    echo -n "Username or token: "
+    read -r username
+    echo -n "Password (leave empty if using token): "
+    read -rs password
+    echo ""
+    
+    if [[ -z "$password" ]]; then
+        # Token authentication
+        local credentials="$username"
+    else
+        # Username/password authentication
+        local credentials="${username}:${password}"
+    fi
+    
+    save_credentials "$hostname" "$credentials"
+    
+    # Update repo URL with credentials
+    if [[ "$repo_url" =~ ^https:// ]]; then
+        if [[ -z "$password" ]]; then
+            repo_url="https://${username}@${hostname}${repo_url#https://$hostname}"
+        else
+            repo_url="https://${username}:${password}@${hostname}${repo_url#https://$hostname}"
+        fi
+    fi
+    
+    # Try again with credentials
+    if git ls-remote "$repo_url" >/dev/null 2>&1; then
+        return 0
+    fi
+    
+    log_error "Still cannot access repository after providing credentials"
+    return 1
+}
+
+# ===========================================================
+# Commands
+# ===========================================================
+
+cmd_init() {
+    local manifest_name="${1:-kero.yml}"
+    
+    if [[ -f "$manifest_name" ]] || [[ -f ".kerorc" ]]; then
+        log_warn "Manifest already exists in this directory"
+        return 1
+    fi
+    
+    cat > "$manifest_name" << 'EOF'
+# kero.yml
+# ===========================================
+# Project manifest for kero.sh
+# Defines Git dependencies with semantic version control.
+#
+# How to fill this manifest:
+# - name: Your project name
+# - version: Semantic version (e.g., "1.0.0")
+# - install_path: Directory where dependencies will be installed (default: "./vendor")
+# - dependencies: List of production dependencies
+#   Each dependency needs:
+#     - name: Package name (e.g., "user/repo" for GitHub, "gitlab.com/user/repo" for GitLab, "./path" for local)
+#     - version: Version constraint ("*" for any, "^1.2" for compatible, "~2.0" for patch updates, "1.0.3" for exact)
+#     - source: "github", "gitlab", or "local"
+# - dev-dependencies: Development-only dependencies (same format as dependencies)
+# - platform: Shell version requirements (e.g., bash: ">=4.0", zsh: ">=5.0")
+# - scripts: Scripts you can run with 'kero run <script-name>'
+# - env: Environment variables to export when running scripts
+# - autoload: File patterns to include in kero.auto.inc.sh (default: "src/*")
+
+name: "my-project"
+version: "1.0.0"
+description: "Project managed by kero.sh"
+author: ""
+license: "MIT"
+
+# Directory where dependencies will be installed
+# Default: "./vendor" if not specified
+install_path: "./vendor"
+
+# Production dependencies
+dependencies:
+  - name: "caherrera/shell-helpers"
+    version: "*"
+    source: "github"
+
+# Development dependencies (installed unless --no-dev is used)
+dev-dependencies:
+  - name: "caherrera/shellunittest"
+    version: "*"
+    source: "github"
+
+# Shell version requirements
+platform:
+  bash: ">=4.0"
+  zsh: ">=5.0"
+
+# Scripts that can be run with 'kero run <name>'
+scripts: {}
+
+# Environment variables to export
+env: {}
+
+# Hooks to run at specific events
+hooks:
+  postinstall: ""
+
+# Autoload patterns (files to include in kero.auto.inc.sh)
+# Default: "src/*" if not specified
+autoload: "src/*"
+
+repository: ""
+homepage: ""
+EOF
+    
+    log_success "Manifest created at ./$manifest_name"
+}
+
+cmd_add() {
+    if [[ -z "${1:-}" ]]; then
+        log_error "Usage: kero add <url|repo|path> [version]"
+        return 1
+    fi
+    
+    local input="$1"
+    local version="${2:-*}"
+    local source=""
+    local name=""
+    
+    # Detectar tipo de fuente
+    if [[ "$input" =~ ^https?://github\.com/(.+)$ ]] || [[ "$input" =~ ^github\.com/(.+)$ ]]; then
+        source="github"
+        name="${BASH_REMATCH[1]}"
+        name=$(echo "$name" | sed 's|\.git$||')
+    elif [[ "$input" =~ ^https?://gitlab\.com/(.+)$ ]] || [[ "$input" =~ ^gitlab\.com/(.+)$ ]]; then
+        source="gitlab"
+        name="${BASH_REMATCH[1]}"
+        name=$(echo "$name" | sed 's|\.git$||')
+    elif [[ "$input" =~ ^\./ ]] || [[ -d "$input" ]]; then
+        source="local"
+        name="$input"
+    else
+        # Assume GitHub by default
+        source="github"
+        name="$input"
+    fi
+    
+    # Download dependency
+    download_dependency "$name" "$version" "$source"
+    
+    # Update manifest
+    if [[ ! -f "$KERO_MANIFEST" ]]; then
+        log_error "Manifest not found. Run 'kero init' first."
+        return 1
+    fi
+    
+    # Add to manifest (simple append to dependencies)
+    # This is a basic implementation - in production should preserve YAML format better
+    local temp_file=$(mktemp)
+    local in_deps=0
+    local deps_added=0
+    
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^dependencies: ]]; then
+            in_deps=1
+            echo "$line"
+            continue
+        fi
+        
+        if [[ $in_deps -eq 1 ]] && [[ ! "$line" =~ ^[[:space:]]*- ]] && [[ ! "$line" =~ ^[[:space:]]*# ]] && [[ -n "$line" ]]; then
+            # Add dependency before next section
+            if [[ $deps_added -eq 0 ]]; then
+                echo "  - name: \"$name\""
+                echo "    version: \"$version\""
+                echo "    source: \"$source\""
+                deps_added=1
+            fi
+            in_deps=0
+        fi
+        
+        echo "$line"
+    done < "$KERO_MANIFEST" > "$temp_file"
+    
+    # If not added (dependencies was empty), add it at the end of dependencies
+    if [[ $deps_added -eq 0 ]]; then
+        sed -i.bak '/^dependencies:/a\
+  - name: "'"$name"'"\
+    version: "'"$version"'"\
+    source: "'"$source"'"\
+' "$temp_file" 2>/dev/null || {
+            # Fallback para macOS
+            awk -v name="$name" -v version="$version" -v source="$source" '
+                /^dependencies:/ { print; print "  - name: \"" name "\""; print "    version: \"" version "\""; print "    source: \"" source "\""; next }
+                { print }
+            ' "$KERO_MANIFEST" > "$temp_file"
+        }
+    fi
+    
+    mv "$temp_file" "$KERO_MANIFEST"
+    log_success "Added $name to manifest"
+}
+
+cmd_list() {
+    if [[ ! -f "$KERO_MANIFEST" ]]; then
+        log_error "Manifest not found. Run 'kero init' first."
+        return 1
+    fi
+    
+    echo -e "${BOLD}📦 Dependencies:${NC}"
+    
+    local install_path=$(get_install_path)
+    local current_name=""
+    local current_version=""
+    local current_source=""
+    local has_deps=0
+    
+    while IFS= read -r line; do
+        line=$(echo "$line" | sed 's/^[[:space:]]*//')
+        
+        if [[ "$line" =~ ^"-" ]]; then
+            if [[ -n "$current_name" ]]; then
+                has_deps=1
+                local vendor_path="$install_path/$(normalize_vendor_path "$current_name")"
+                local status="❌"
+                if [[ -d "$vendor_path" ]]; then
+                    status="✅"
+                fi
+                echo "  $status $current_name ($current_version) [$current_source]"
+            fi
+            current_name=""
+            current_version="*"
+            current_source="github"
+        elif [[ "$line" =~ ^name:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^name:[[:space:]]*(.+)$ ]]; then
+            current_name="${BASH_REMATCH[1]}"
+            current_name=$(echo "$current_name" | sed 's/^"//;s/"$//')
+        elif [[ "$line" =~ ^version:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^version:[[:space:]]*(.+)$ ]]; then
+            current_version="${BASH_REMATCH[1]}"
+            current_version=$(echo "$current_version" | sed 's/^"//;s/"$//')
+        elif [[ "$line" =~ ^source:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^source:[[:space:]]*(.+)$ ]]; then
+            current_source="${BASH_REMATCH[1]}"
+            current_source=$(echo "$current_source" | sed 's/^"//;s/"$//')
+        fi
+    done < <(parse_dependencies)
+    
+    # Show last dependency
+    if [[ -n "$current_name" ]]; then
+        has_deps=1
+        local vendor_path="$install_path/$(normalize_vendor_path "$current_name")"
+        local status="❌"
+        if [[ -d "$vendor_path" ]]; then
+            status="✅"
+        fi
+        echo "  $status $current_name ($current_version) [$current_source]"
+    fi
+    
+    if [[ $has_deps -eq 0 ]]; then
+        echo "  (none)"
+    fi
+}
+
+cmd_install() {
+    local install_dev=1
+    local global_install=0
+    local global_package=""
+    
+    # Parse flags
+    local args=()
+    for arg in "$@"; do
+        case "$arg" in
+            --no-dev)
+                install_dev=0
+                ;;
+            --dev)
+                install_dev=2
+                ;;
+            -g|--global)
+                global_install=1
+                ;;
+            *)
+                if [[ $global_install -eq 1 ]] && [[ -z "$global_package" ]]; then
+                    global_package="$arg"
+                else
+                    args+=("$arg")
+                fi
+                ;;
+        esac
+    done
+    
+    # Global installation
+    if [[ $global_install -eq 1 ]]; then
+        if [[ -z "$global_package" ]]; then
+            log_error "Usage: kero install -g <package>"
+            return 1
+        fi
+        
+        # Use GNU directory structure for global installations
+        mkdir -p "$KERO_VENDOR_DIR"
+        mkdir -p "$KERO_ETC_DIR"
+        mkdir -p "$KERO_VAR_DIR"
+        
+        # Detect source and download
+        local source="github"
+        local name="$global_package"
+        
+        if [[ "$global_package" =~ ^gitlab\.com/ ]]; then
+            source="gitlab"
+            name=$(echo "$global_package" | sed 's|^gitlab\.com/||')
+        elif [[ "$global_package" =~ ^\./ ]] || [[ -d "$global_package" ]]; then
+            source="local"
+            name="$global_package"
+        fi
+        
+        download_dependency "$name" "*" "$source" "$KERO_VENDOR_DIR"
+        
+        # Update global manifest in etc/
+        local global_manifest="$KERO_ETC_DIR/kero.global.yml"
+        if [[ ! -f "$global_manifest" ]]; then
+            cat > "$global_manifest" << EOF
+name: "kero-global"
+version: "1.0.0"
+dependencies: []
+EOF
+        fi
+        
+        log_success "Installed $name globally"
+        return 0
+    fi
+    
+    # Local installation
+    if [[ ! -f "$KERO_MANIFEST" ]]; then
+        log_error "Manifest not found. Run 'kero init' first."
+        return 1
+    fi
+    
+    # Validate platform
+    validate_platform "$KERO_MANIFEST" || {
+        log_error "Platform requirements not met"
+        return 1
+    }
+    
+    log_step "Installing dependencies..."
+    
+    local install_path=$(get_install_path)
+    mkdir -p "$install_path"
+    
+    # Check constraints before installing
+    local current_name=""
+    local current_source=""
+    while IFS= read -r line; do
+        line=$(echo "$line" | sed 's/^[[:space:]]*//')
+        if [[ "$line" =~ ^"-" ]]; then
+            if [[ -n "$current_name" ]] && [[ -n "$current_source" ]]; then
+                check_constraints "$current_name" "$install_path" "$KERO_MANIFEST" || return 1
+            fi
+            current_name=""
+            current_source=""
+        elif [[ "$line" =~ ^name:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^name:[[:space:]]*(.+)$ ]]; then
+            current_name="${BASH_REMATCH[1]}"
+            current_name=$(echo "$current_name" | sed 's/^"//;s/"$//')
+        elif [[ "$line" =~ ^source:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^source:[[:space:]]*(.+)$ ]]; then
+            current_source="${BASH_REMATCH[1]}"
+            current_source=$(echo "$current_source" | sed 's/^"//;s/"$//')
+        fi
+    done < <(parse_dependencies "$KERO_MANIFEST" "dependencies")
+    
+    # Load production dependencies recursively
+    load_dependencies_recursive "$KERO_MANIFEST" "$install_path"
+    
+    # Load dev dependencies if requested
+    if [[ $install_dev -ne 0 ]]; then
+        log_step "Installing dev dependencies..."
+        # Parse and load dev-dependencies
+        local dev_current_name=""
+        local dev_current_version=""
+        local dev_current_source=""
+        
+        while IFS= read -r line; do
+            line=$(echo "$line" | sed 's/^[[:space:]]*//')
+            if [[ "$line" =~ ^"-" ]]; then
+                if [[ -n "$dev_current_name" ]] && [[ -n "$dev_current_source" ]]; then
+                    check_constraints "$dev_current_name" "$install_path" "$KERO_MANIFEST" || return 1
+                    download_dependency "$dev_current_name" "${dev_current_version:-*}" "$dev_current_source" "$install_path"
+                    local dep_manifest=$(find_manifest "$install_path/$(normalize_vendor_path "$dev_current_name")")
+                    if [[ -f "$dep_manifest" ]]; then
+                        load_dependencies_recursive "$dep_manifest" "$install_path"
+                    fi
+                fi
+                dev_current_name=""
+                dev_current_version=""
+                dev_current_source=""
+            elif [[ "$line" =~ ^name:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^name:[[:space:]]*(.+)$ ]]; then
+                dev_current_name="${BASH_REMATCH[1]}"
+                dev_current_name=$(echo "$dev_current_name" | sed 's/^"//;s/"$//')
+            elif [[ "$line" =~ ^version:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^version:[[:space:]]*(.+)$ ]]; then
+                dev_current_version="${BASH_REMATCH[1]}"
+                dev_current_version=$(echo "$dev_current_version" | sed 's/^"//;s/"$//')
+            elif [[ "$line" =~ ^source:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^source:[[:space:]]*(.+)$ ]]; then
+                dev_current_source="${BASH_REMATCH[1]}"
+                dev_current_source=$(echo "$dev_current_source" | sed 's/^"//;s/"$//')
+            fi
+        done < <(parse_dependencies "$KERO_MANIFEST" "dev-dependencies")
+        
+        # Process last dev dependency
+        if [[ -n "$dev_current_name" ]] && [[ -n "$dev_current_source" ]]; then
+            check_constraints "$dev_current_name" "$install_path" "$KERO_MANIFEST" || return 1
+            download_dependency "$dev_current_name" "${dev_current_version:-*}" "$dev_current_source" "$install_path"
+        fi
+    fi
+    
+    # Generate/update lock file
+    local lock_file="${KERO_LOCKFILE:-kero.lock}"
+    log_step "Generating lock file: $lock_file"
+    
+    {
+        echo "# kero.lock - Generated automatically by kero.sh"
+        echo "# DO NOT edit manually"
+        echo ""
+        echo "version: \"$KERO_VERSION\""
+        echo "timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo ""
+        echo "packages:"
+        
+        # Write package information
+        local current_name=""
+        local current_version=""
+        local current_source=""
+        
+        while IFS= read -r line; do
+            line=$(echo "$line" | sed 's/^[[:space:]]*//')
+            
+            if [[ "$line" =~ ^"-" ]]; then
+                if [[ -n "$current_name" ]] && [[ -n "$current_source" ]]; then
+                    local vendor_path="$install_path/$(normalize_vendor_path "$current_name")"
+                    if [[ -d "$vendor_path" ]]; then
+                        local md5sum=$(calculate_dir_md5 "$vendor_path")
+                        local git_sha=""
+                        
+                        if [[ -d "$vendor_path/.git" ]]; then
+                            cd "$vendor_path"
+                            git_sha=$(git rev-parse HEAD 2>/dev/null || echo "")
+                            cd - >/dev/null
+                        fi
+                        
+                        echo "  - name: \"$current_name\""
+                        echo "    version: \"${current_version:-*}\""
+                        echo "    source: \"$current_source\""
+                        echo "    path: \"$vendor_path\""
+                        echo "    md5sum: \"$md5sum\""
+                        if [[ -n "$git_sha" ]]; then
+                            echo "    sha: \"$git_sha\""
+                        fi
+                        echo "    installed: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                    fi
+                fi
+                current_name=""
+                current_version=""
+                current_source=""
+            elif [[ "$line" =~ ^name:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^name:[[:space:]]*(.+)$ ]]; then
+                current_name="${BASH_REMATCH[1]}"
+                current_name=$(echo "$current_name" | sed 's/^"//;s/"$//')
+            elif [[ "$line" =~ ^version:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^version:[[:space:]]*(.+)$ ]]; then
+                current_version="${BASH_REMATCH[1]}"
+                current_version=$(echo "$current_version" | sed 's/^"//;s/"$//')
+            elif [[ "$line" =~ ^source:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^source:[[:space:]]*(.+)$ ]]; then
+                current_source="${BASH_REMATCH[1]}"
+                current_source=$(echo "$current_source" | sed 's/^"//;s/"$//')
+            fi
+        done < <(parse_dependencies)
+        
+        # Process last dependency
+        if [[ -n "$current_name" ]] && [[ -n "$current_source" ]]; then
+            local vendor_path="$install_path/$(normalize_vendor_path "$current_name")"
+            if [[ -d "$vendor_path" ]]; then
+                local md5sum=$(calculate_dir_md5 "$vendor_path")
+                local git_sha=""
+                
+                if [[ -d "$vendor_path/.git" ]]; then
+                    cd "$vendor_path"
+                    git_sha=$(git rev-parse HEAD 2>/dev/null || echo "")
+                    cd - >/dev/null
+                fi
+                
+                echo "  - name: \"$current_name\""
+                echo "    version: \"${current_version:-*}\""
+                echo "    source: \"$current_source\""
+                echo "    path: \"$vendor_path\""
+                echo "    md5sum: \"$md5sum\""
+                if [[ -n "$git_sha" ]]; then
+                    echo "    sha: \"$git_sha\""
+                fi
+                echo "    installed: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            fi
+        fi
+    } > "$lock_file"
+    
+    log_success "Installation complete. Lock file generated: $lock_file"
+}
+
+cmd_update() {
+    if [[ ! -f "$KERO_MANIFEST" ]]; then
+        log_error "Manifest not found. Run 'kero init' first."
+        return 1
+    fi
+    
+    log_step "Checking for updates..."
+    
+    local install_path=$(get_install_path)
+    local current_name=""
+    local current_version=""
+    local current_source=""
+    
+    while IFS= read -r line; do
+        line=$(echo "$line" | sed 's/^[[:space:]]*//')
+        
+        if [[ "$line" =~ ^"-" ]]; then
+            if [[ -n "$current_name" ]]; then
+                local vendor_path="$install_path/$(normalize_vendor_path "$current_name")"
+                if [[ -d "$vendor_path" ]] && [[ "$current_source" != "local" ]]; then
+                    log_step "Updating $current_name..."
+                    cd "$vendor_path"
+                    git fetch --tags >/dev/null 2>&1 || true
+                    git pull >/dev/null 2>&1 || log_warn "Could not update $current_name"
+                    cd - >/dev/null
+                fi
+            fi
+            current_name=""
+            current_version="*"
+            current_source="github"
+        elif [[ "$line" =~ ^name:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^name:[[:space:]]*(.+)$ ]]; then
+            current_name="${BASH_REMATCH[1]}"
+            current_name=$(echo "$current_name" | sed 's/^"//;s/"$//')
+        elif [[ "$line" =~ ^version:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^version:[[:space:]]*(.+)$ ]]; then
+            current_version="${BASH_REMATCH[1]}"
+            current_version=$(echo "$current_version" | sed 's/^"//;s/"$//')
+        elif [[ "$line" =~ ^source:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^source:[[:space:]]*(.+)$ ]]; then
+            current_source="${BASH_REMATCH[1]}"
+            current_source=$(echo "$current_source" | sed 's/^"//;s/"$//')
+        fi
+    done < <(parse_dependencies)
+    
+    # Update last dependency
+    if [[ -n "$current_name" ]]; then
+        local vendor_path="$install_path/$(normalize_vendor_path "$current_name")"
+        if [[ -d "$vendor_path" ]] && [[ "$current_source" != "local" ]]; then
+            log_step "Updating $current_name..."
+            cd "$vendor_path"
+            git fetch --tags >/dev/null 2>&1 || true
+            git pull >/dev/null 2>&1 || log_warn "Could not update $current_name"
+            cd - >/dev/null
+        fi
+    fi
+    
+    log_success "Update completed"
+}
+
+cmd_remove() {
+    if [[ -z "${1:-}" ]]; then
+        log_error "Usage: kero remove <dependency-name>"
+        return 1
+    fi
+    
+    local name="$1"
+    
+    if [[ ! -f "$KERO_MANIFEST" ]]; then
+        log_error "Manifest not found."
+        return 1
+    fi
+    
+    # Remove from manifest
+    local temp_file=$(mktemp)
+    local in_dep=0
+    local skip_dep=0
+    
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^[[:space:]]*-[[:space:]]*$ ]] || [[ "$line" =~ ^[[:space:]]*-[[:space:]]*name: ]]; then
+            in_dep=1
+            skip_dep=0
+        fi
+        
+        if [[ $in_dep -eq 1 ]] && [[ "$line" =~ name:[[:space:]]*\"?${name}\"? ]]; then
+            skip_dep=1
+        fi
+        
+        if [[ $skip_dep -eq 0 ]] || [[ ! "$line" =~ ^[[:space:]] ]]; then
+            if [[ $skip_dep -eq 0 ]]; then
+                echo "$line"
+            fi
+        fi
+        
+        if [[ $in_dep -eq 1 ]] && [[ "$line" =~ ^[[:space:]]*[^[:space:]-] ]] && [[ ! "$line" =~ ^[[:space:]]+[a-z]+: ]]; then
+            in_dep=0
+            skip_dep=0
+        fi
+    done < "$KERO_MANIFEST" > "$temp_file"
+    
+    mv "$temp_file" "$KERO_MANIFEST"
+    
+    # Remove directory if exists
+    local install_path=$(get_install_path)
+    local vendor_path="$install_path/$(normalize_vendor_path "$name")"
+    if [[ -d "$vendor_path" ]]; then
+        rm -rf "$vendor_path"
+        log_success "Removed: $name"
+    else
+        log_success "Removed from manifest: $name"
+    fi
+}
+
+cmd_run() {
+    if [[ -z "${1:-}" ]]; then
+        log_error "Usage: kero run <script-name|vendor-path> [--clean-env] [--safe-mode] [args...]"
+        return 1
+    fi
+    
+    local script_name="$1"
+    local clean_env=0
+    shift || true
+    
+    # Check --clean-env and --safe-mode flags
+    local safe_mode=0
+    local args=()
+    for arg in "$@"; do
+        if [[ "$arg" == "--clean-env" ]]; then
+            clean_env=1
+        elif [[ "$arg" == "--safe-mode" ]]; then
+            safe_mode=1
+        else
+            args+=("$arg")
+        fi
+    done
+    set -- "${args[@]}"
+    
+    if [[ ! -f "$KERO_MANIFEST" ]]; then
+        log_error "Manifest not found. Run 'kero init' first."
+        return 1
+    fi
+    
+    log_step "Preparing controlled environment..."
+    
+    # Clean environment if requested
+    if [[ $clean_env -eq 1 ]]; then
+        log_info "Cleaning environment variables..."
+        # Save critical system variables
+        local saved_path="$PATH"
+        local saved_home="$HOME"
+        local saved_user="$USER"
+        local saved_shell="$SHELL"
+        
+        # Clean custom environment variables (avoid system variables)
+        while IFS='=' read -r var_name var_value; do
+            case "$var_name" in
+                PATH|HOME|USER|SHELL|PWD|OLDPWD|SHLVL|_|TERM|LANG|LC_*|TZ|DISPLAY|SSH_*)
+                    # Keep system variables
+                    ;;
+                *)
+                    # Clean custom variables
+                    unset "$var_name" 2>/dev/null || true
+                    ;;
+            esac
+        done < <(env)
+        
+        # Restore critical variables
+        export PATH="$saved_path"
+        export HOME="$saved_home"
+        export USER="$saved_user"
+        export SHELL="$saved_shell"
+    fi
+    
+    # Get install_path from main manifest
+    local install_path=$(get_install_path)
+    
+    # Automatically load all versioned dependencies (recursively)
+    log_step "Loading versioned dependencies..."
+    load_dependencies_recursive "$KERO_MANIFEST" "$install_path"
+    log_success "Dependencies loaded"
+    
+    # Export environment variables from manifest
+    local env_count=0
+    local in_env=0
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^env: ]]; then
+            in_env=1
+            continue
+        fi
+        
+        if [[ $in_env -eq 1 ]]; then
+            if [[ "$line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*):[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*):[[:space:]]*(.+)$ ]]; then
+                local env_key="${BASH_REMATCH[1]}"
+                local env_value="${BASH_REMATCH[2]}"
+                env_value=$(echo "$env_value" | sed 's/^"//;s/"$//')
+                export "$env_key=$env_value"
+                ((env_count++)) || true
+            elif [[ ! "$line" =~ ^[[:space:]] ]] && [[ -n "$line" ]]; then
+                break
+            fi
+        fi
+    done < "$KERO_MANIFEST"
+    
+    if [[ $env_count -gt 0 ]]; then
+        log_success "Exported $env_count environment variable(s)"
+    fi
+    
+    # Search for script in manifest scripts section or vendor directory
+    local script_path=""
+    local in_scripts=0
+    
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^scripts: ]]; then
+            in_scripts=1
+            continue
+        fi
+        
+        if [[ $in_scripts -eq 1 ]]; then
+            if [[ "$line" =~ ^[[:space:]]*${script_name}:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^[[:space:]]*${script_name}:[[:space:]]*(.+)$ ]]; then
+                script_path="${BASH_REMATCH[1]}"
+                script_path=$(echo "$script_path" | sed 's/^"//;s/"$//')
+                break
+            elif [[ ! "$line" =~ ^[[:space:]] ]] && [[ -n "$line" ]]; then
+                break
+            fi
+        fi
+    done < "$KERO_MANIFEST"
+    
+    # If not found in scripts, try as direct path or search in vendor
+    if [[ -z "$script_path" ]]; then
+        # Try as direct path first
+        if [[ -f "$script_name" ]]; then
+            script_path="$script_name"
+        else
+            # Search in vendor directory
+            local found_in_vendor=""
+            for dep_dir in "$install_path"/*; do
+                if [[ -d "$dep_dir" ]]; then
+                    local candidate="$dep_dir/$script_name"
+                    if [[ -f "$candidate" ]]; then
+                        script_path="$candidate"
+                        found_in_vendor=1
+                        break
+                    fi
+                fi
+            done
+            
+            if [[ -z "$found_in_vendor" ]]; then
+                script_path="$script_name"
+            fi
+        fi
+    fi
+    
+    # Verify script exists
+    if [[ ! -f "$script_path" ]]; then
+        log_error "Script not found: $script_path"
+        return 1
+    fi
+    
+    # Load autoload if exists
+    if [[ -f "$install_path/kero.auto.inc.sh" ]]; then
+        log_step "Loading autoload..."
+        source "$install_path/kero.auto.inc.sh"
+    fi
+    
+    # Safe mode: validate script path
+    if [[ $safe_mode -eq 1 ]]; then
+        local script_allowed=0
+        # Check if script is in declared paths
+        local install_path=$(get_install_path)
+        if [[ "$script_path" =~ ^"$install_path" ]] || [[ "$script_path" =~ ^"$(pwd)" ]]; then
+            script_allowed=1
+        fi
+        
+        # Also check scripts section
+        local in_scripts=0
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^scripts: ]]; then
+                in_scripts=1
+                continue
+            fi
+            if [[ $in_scripts -eq 1 ]] && [[ "$line" =~ :[[:space:]]*\"?${script_path}\"? ]]; then
+                script_allowed=1
+                break
+            fi
+        done < "$KERO_MANIFEST"
+        
+        if [[ $script_allowed -eq 0 ]]; then
+            log_error "Script not in allowed paths (safe mode enabled)"
+            return 1
+        fi
+    fi
+    
+    log_step "Running: $script_path"
+    
+    # Execute script with remaining arguments
+    bash "$script_path" "$@"
+}
+
+expand_glob() {
+    local pattern="$1"
+    local base_dir="${2:-.}"
+    
+    # If no glob, return as is
+    if [[ ! "$pattern" =~ [\*\?\[\] ]]; then
+        if [[ -f "$base_dir/$pattern" ]]; then
+            echo "$base_dir/$pattern"
+        fi
+        return 0
+    fi
+    
+    # Convert glob pattern to find pattern
+    local find_pattern=$(echo "$pattern" | sed 's|\*|.*|g' | sed 's|?|.|g')
+    
+    # Search in base_dir and subdirectories
+    if [[ -d "$base_dir" ]]; then
+        find "$base_dir" -type f -name "$(basename "$pattern")" 2>/dev/null | while IFS= read -r file; do
+            # Verify that relative path matches pattern
+            local rel_path="${file#$base_dir/}"
+            if [[ "$rel_path" =~ ^${find_pattern}$ ]] || [[ "$rel_path" == "$pattern" ]]; then
+                echo "$file"
+            fi
+        done
+        
+        # Also try with globstar if available
+        local old_globstar=$(shopt -p globstar 2>/dev/null || echo "")
+        shopt -s globstar nullglob 2>/dev/null || true
+        
+        for file in "$base_dir"/$pattern; do
+            if [[ -f "$file" ]]; then
+                echo "$file"
+            fi
+        done
+        
+        eval "$old_globstar" 2>/dev/null || true
+    fi
+}
+
+cmd_autoload() {
+    if [[ ! -f "$KERO_MANIFEST" ]]; then
+        log_error "Manifest not found. Run 'kero init' first."
+        return 1
+    fi
+    
+    log_step "Generating kero.auto.inc.sh..."
+    
+    local install_path=$(get_install_path)
+    local autoload_file="$install_path/kero.auto.inc.sh"
+    local autoload_patterns="src/*"
+    local project_root=$(dirname "$KERO_MANIFEST")
+    [[ -z "$project_root" ]] && project_root="."
+    
+    # Read autoload section from manifest
+    local in_autoload=0
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^autoload: ]]; then
+            in_autoload=1
+            # Can be a simple string or a list
+            if [[ "$line" =~ autoload:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ autoload:[[:space:]]*(.+)$ ]]; then
+                autoload_patterns="${BASH_REMATCH[1]}"
+                autoload_patterns=$(echo "$autoload_patterns" | sed 's/^"//;s/"$//')
+            fi
+            continue
+        fi
+        
+        if [[ $in_autoload -eq 1 ]]; then
+            if [[ "$line" =~ ^[[:space:]]*-\"[^\"]+\" ]] || [[ "$line" =~ ^[[:space:]]*-(.+)$ ]]; then
+                local pattern="${BASH_REMATCH[1]}"
+                pattern=$(echo "$pattern" | sed 's/^"//;s/"$//;s/^[[:space:]]*//')
+                autoload_patterns="$autoload_patterns"$'\n'"$pattern"
+            elif [[ ! "$line" =~ ^[[:space:]] ]] && [[ -n "$line" ]]; then
+                break
+            fi
+        fi
+    done < "$KERO_MANIFEST"
+    
+    # Create directory if it doesn't exist
+    mkdir -p "$install_path"
+    
+    # Generate autoload file
+    {
+        echo "# kero.auto.inc.sh - Generated automatically by kero.sh"
+        echo "# DO NOT edit manually"
+        echo ""
+        
+        # Process each pattern
+        while IFS= read -r pattern; do
+            [[ -z "$pattern" ]] && continue
+            
+            pattern=$(echo "$pattern" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            
+            # First: load from installed dependencies in vendor
+            if [[ -d "$install_path" ]]; then
+                for dep_dir in "$install_path"/*; do
+                    if [[ -d "$dep_dir" ]]; then
+                        # Expand glob within each dependency
+                        while IFS= read -r file; do
+                            if [[ -f "$file" ]]; then
+                                # Convert to relative path from project if possible
+                                local abs_file=$(cd "$(dirname "$file")" && pwd)/$(basename "$file")
+                                local project_abs=$(cd "$project_root" && pwd)
+                                
+                                if [[ "$abs_file" =~ ^"$project_abs" ]]; then
+                                    # Relative path from project
+                                    local rel_path="${abs_file#$project_abs/}"
+                                    echo "source \"$rel_path\""
+                                else
+                                    # Use absolute path
+                                    echo "source \"$abs_file\""
+                                fi
+                            fi
+                        done < <(expand_glob "$pattern" "$dep_dir")
+                    fi
+                done
+            fi
+        done < <(echo "$autoload_patterns")
+        
+        # Second: load local files from lib/ directory
+        local lib_dir="$project_root/lib"
+        if [[ -d "$lib_dir" ]]; then
+            # Find all .sh files in lib/
+            find "$lib_dir" -type f -name "*.sh" 2>/dev/null | sort | while IFS= read -r file; do
+                local rel_path="${file#$project_root/}"
+                echo "source \"$rel_path\""
+            done
+        fi
+    } > "$autoload_file"
+    
+    log_success "Generated: $autoload_file"
+}
+
+cmd_check() {
+    if [[ ! -f "$KERO_MANIFEST" ]]; then
+        log_error "Manifest not found. Run 'kero init' first."
+        return 1
+    fi
+    
+    log_step "Building dependency tree..."
+    
+    # Build dependency tree recursively
+    build_dependency_tree() {
+        local manifest_file="$1"
+        local prefix="$2"
+        local install_path="$3"
+        local depth="${4:-0}"
+        
+        if [[ $depth -gt 10 ]]; then
+            return 0
+        fi
+        
+        local current_name=""
+        local current_version=""
+        local current_source=""
+        
+        while IFS= read -r line; do
+            line=$(echo "$line" | sed 's/^[[:space:]]*//')
+            
+            if [[ "$line" =~ ^"-" ]]; then
+                if [[ -n "$current_name" ]] && [[ -n "$current_source" ]]; then
+                    local vendor_path="$install_path/$(normalize_vendor_path "$current_name")"
+                    local is_installed=""
+                    if [[ -d "$vendor_path" ]]; then
+                        is_installed=" ✅"
+                    else
+                        is_installed=" ❌"
+                    fi
+                    
+                    echo "${prefix}${current_name} (${current_version:-*})${is_installed}"
+                    
+                    # Recursively check dependencies
+                    if [[ -d "$vendor_path" ]]; then
+                        local dep_manifest=$(find_manifest "$vendor_path")
+                        if [[ -f "$dep_manifest" ]]; then
+                            local new_prefix=""
+                            if [[ "$prefix" =~ └ ]]; then
+                                new_prefix="${prefix//└/ }   └── "
+                            else
+                                new_prefix="${prefix}   └── "
+                            fi
+                            build_dependency_tree "$dep_manifest" "$new_prefix" "$install_path" $((depth + 1))
+                        fi
+                    fi
+                fi
+                current_name=""
+                current_version=""
+                current_source=""
+            elif [[ "$line" =~ ^name:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^name:[[:space:]]*(.+)$ ]]; then
+                current_name="${BASH_REMATCH[1]}"
+                current_name=$(echo "$current_name" | sed 's/^"//;s/"$//')
+            elif [[ "$line" =~ ^version:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^version:[[:space:]]*(.+)$ ]]; then
+                current_version="${BASH_REMATCH[1]}"
+                current_version=$(echo "$current_version" | sed 's/^"//;s/"$//')
+            elif [[ "$line" =~ ^source:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^source:[[:space:]]*(.+)$ ]]; then
+                current_source="${BASH_REMATCH[1]}"
+                current_source=$(echo "$current_source" | sed 's/^"//;s/"$//')
+            fi
+        done < <(parse_dependencies "$manifest_file")
+        
+        # Process last dependency
+        if [[ -n "$current_name" ]] && [[ -n "$current_source" ]]; then
+            local vendor_path="$install_path/$(normalize_vendor_path "$current_name")"
+            local is_installed=""
+            if [[ -d "$vendor_path" ]]; then
+                is_installed=" ✅"
+            else
+                is_installed=" ❌"
+            fi
+            echo "${prefix}${current_name} (${current_version:-*})${is_installed}"
+            
+            if [[ -d "$vendor_path" ]]; then
+                local dep_manifest=$(find_manifest "$vendor_path")
+                if [[ -f "$dep_manifest" ]]; then
+                    local new_prefix=""
+                    if [[ "$prefix" =~ └ ]]; then
+                        new_prefix="${prefix//└/ }   └── "
+                    else
+                        new_prefix="${prefix}   └── "
+                    fi
+                    build_dependency_tree "$dep_manifest" "$new_prefix" "$install_path" $((depth + 1))
+                fi
+            fi
+        fi
+    }
+    
+    local install_path=$(get_install_path)
+    local project_name=$(get_yaml_value "name" "$KERO_MANIFEST")
+    project_name="${project_name:-project}"
+    
+    echo -e "${BOLD}Dependency Tree:${NC}"
+    echo "$project_name"
+    build_dependency_tree "$KERO_MANIFEST" "└── " "$install_path"
+}
+
+cmd_show() {
+    if [[ ! -f "$KERO_MANIFEST" ]]; then
+        log_error "Manifest not found. Run 'kero init' first."
+        return 1
+    fi
+    
+    local package_name="${1:-}"
+    local install_path=$(get_install_path)
+    
+    if [[ -z "$package_name" ]]; then
+        # List all packages
+        echo -e "${BOLD}Installed packages:${NC}"
+        local current_name=""
+        local current_version=""
+        local current_source=""
+        
+        while IFS= read -r line; do
+            line=$(echo "$line" | sed 's/^[[:space:]]*//')
+            
+            if [[ "$line" =~ ^"-" ]]; then
+                if [[ -n "$current_name" ]]; then
+                    local vendor_path="$install_path/$(normalize_vendor_path "$current_name")"
+                    if [[ -d "$vendor_path" ]]; then
+                        echo "  - $current_name (${current_version:-*}) [$current_source]"
+                    fi
+                fi
+                current_name=""
+                current_version=""
+                current_source=""
+            elif [[ "$line" =~ ^name:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^name:[[:space:]]*(.+)$ ]]; then
+                current_name="${BASH_REMATCH[1]}"
+                current_name=$(echo "$current_name" | sed 's/^"//;s/"$//')
+            elif [[ "$line" =~ ^version:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^version:[[:space:]]*(.+)$ ]]; then
+                current_version="${BASH_REMATCH[1]}"
+                current_version=$(echo "$current_version" | sed 's/^"//;s/"$//')
+            elif [[ "$line" =~ ^source:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^source:[[:space:]]*(.+)$ ]]; then
+                current_source="${BASH_REMATCH[1]}"
+                current_source=$(echo "$current_source" | sed 's/^"//;s/"$//')
+            fi
+        done < <(parse_dependencies)
+    else
+        # Show specific package
+        local vendor_path="$install_path/$(normalize_vendor_path "$package_name")"
+        if [[ ! -d "$vendor_path" ]]; then
+            log_error "Package not found: $package_name"
+            return 1
+        fi
+        
+        echo -e "${BOLD}Package: $package_name${NC}"
+        echo "  Path: $vendor_path"
+        if [[ -d "$vendor_path/.git" ]]; then
+            cd "$vendor_path"
+            local git_sha=$(git rev-parse HEAD 2>/dev/null || echo "")
+            local git_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+            cd - >/dev/null
+            echo "  SHA: $git_sha"
+            echo "  Branch: $git_branch"
+        fi
+    fi
+}
+
+cmd_validate() {
+    if [[ ! -f "$KERO_MANIFEST" ]]; then
+        log_error "Manifest not found."
+        return 1
+    fi
+    
+    log_step "Validating manifest..."
+    
+    # Basic YAML structure check
+    if ! grep -q "^name:" "$KERO_MANIFEST" 2>/dev/null; then
+        log_error "Manifest missing 'name' field"
+        return 1
+    fi
+    
+    # Check dependencies format
+    local in_deps=0
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^dependencies: ]]; then
+            in_deps=1
+            continue
+        fi
+        
+        if [[ $in_deps -eq 1 ]] && [[ "$line" =~ ^[[:space:]]*- ]]; then
+            if [[ ! "$line" =~ name: ]] && [[ ! "$line" =~ ^[[:space:]]*-[[:space:]]*$ ]]; then
+                log_warn "Dependency entry may be malformed"
+            fi
+        fi
+    done < "$KERO_MANIFEST"
+    
+    log_success "Manifest is valid"
+    return 0
+}
+
+cmd_outdated() {
+    if [[ ! -f "$KERO_MANIFEST" ]]; then
+        log_error "Manifest not found. Run 'kero init' first."
+        return 1
+    fi
+    
+    log_step "Checking for updates..."
+    
+    echo -e "${BOLD}vendor/package        | installed | available${NC}"
+    echo "----------------------|-----------|----------"
+    
+    local install_path=$(get_install_path)
+    local current_name=""
+    local current_version=""
+    local current_source=""
+    
+    while IFS= read -r line; do
+        line=$(echo "$line" | sed 's/^[[:space:]]*//')
+        
+        if [[ "$line" =~ ^"-" ]]; then
+            if [[ -n "$current_name" ]] && [[ -n "$current_source" ]] && [[ "$current_source" != "local" ]]; then
+                local vendor_path="$install_path/$(normalize_vendor_path "$current_name")"
+                if [[ -d "$vendor_path" ]] && [[ -d "$vendor_path/.git" ]]; then
+                    cd "$vendor_path"
+                    git fetch --tags >/dev/null 2>&1 || true
+                    local latest_tag=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
+                    cd - >/dev/null
+                    
+                    if [[ -n "$latest_tag" ]] && [[ "$latest_tag" != "$current_version" ]]; then
+                        printf "%-21s | %-9s | %s\n" "$current_name" "${current_version:-*}" "$latest_tag"
+                    fi
+                fi
+            fi
+            current_name=""
+            current_version=""
+            current_source=""
+        elif [[ "$line" =~ ^name:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^name:[[:space:]]*(.+)$ ]]; then
+            current_name="${BASH_REMATCH[1]}"
+            current_name=$(echo "$current_name" | sed 's/^"//;s/"$//')
+        elif [[ "$line" =~ ^version:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^version:[[:space:]]*(.+)$ ]]; then
+            current_version="${BASH_REMATCH[1]}"
+            current_version=$(echo "$current_version" | sed 's/^"//;s/"$//')
+        elif [[ "$line" =~ ^source:[[:space:]]*\"(.+)\" ]] || [[ "$line" =~ ^source:[[:space:]]*(.+)$ ]]; then
+            current_source="${BASH_REMATCH[1]}"
+            current_source=$(echo "$current_source" | sed 's/^"//;s/"$//')
+        fi
+    done < <(parse_dependencies)
+}
+
+cmd_global() {
+    if [[ -z "${1:-}" ]]; then
+        log_error "Usage: kero global <package>"
+        return 1
+    fi
+    
+    # Alias for kero install -g
+    cmd_install -g "$@"
+}
+
+cmd_help() {
+    cat << 'EOF'
+kero.sh - Package manager for Bash
+
+USAGE:
+    kero <command> [options]
+
+COMMANDS:
+    init [name]            Create a new manifest (kero.yml)
+    add <url|repo|path>    Add and download a dependency
+    install [--dev|--no-dev] Install all dependencies
+    install -g <package>   Install package globally
+    list                   List installed dependencies
+    check                  Show dependency tree
+    update                 Update all dependencies
+    remove <name>          Remove a dependency
+    run <script> [args]    Run a script in controlled environment
+    autoload               Generate kero.auto.inc.sh with includes
+    show [package]         Show package information
+    validate               Validate manifest
+    outdated               Show outdated packages
+    global <package>       Install package globally (alias for install -g)
+    help                   Show this help
+    about                  Show information about kero.sh
+
+EXAMPLES:
+    kero init
+    kero add github.com/user/repo
+    kero add ./local/path
+    kero install
+    kero list
+    kero check
+    kero run test
+    kero autoload
+
+For more information, visit https://kero.sh
+EOF
+}
+
+cmd_about() {
+    show_logo
+    echo -e "${BOLD}kero.sh v${KERO_VERSION}${NC}"
+    echo ""
+    echo "Package manager for Bash"
+    echo "Compatible with bash 4+ and zsh"
+    echo ""
+    echo "GNU Filesystem Hierarchy Standard:"
+    echo "  $KERO_HOME/"
+    echo "  ├── bin/     - Executables"
+    echo "  ├── lib/     - Libraries"
+    echo "  │   └── vendor/ - Global packages"
+    echo "  ├── share/   - Shared data files"
+    echo "  ├── etc/     - Configuration files"
+    echo "  ├── var/     - Cache, logs, lock files"
+    echo "  └── man/     - Documentation"
+    echo ""
+    echo "Author: Carlos Herrera"
+    echo "License: MIT"
+    echo ""
+    echo "Homepage: https://kero.sh"
+}
+
+# ===========================================================
+# Main entry point
+# ===========================================================
+
+main() {
+    # Initialize GNU Filesystem Hierarchy Standard directory structure
+    # bin/   - Executables
+    # lib/   - Libraries and vendor packages
+    # share/ - Shared data files, templates
+    # etc/   - Configuration files
+    # var/   - Variable data (cache, logs, lock files)
+    # man/   - Manual pages and documentation
+    mkdir -p "$KERO_BIN_DIR"
+    mkdir -p "$KERO_VENDOR_DIR"
+    mkdir -p "$KERO_SHARE_DIR"
+    mkdir -p "$KERO_ETC_DIR"
+    mkdir -p "$KERO_VAR_DIR"
+    mkdir -p "$KERO_MAN_DIR"
+    
+    # Find manifest if not defined
+    if [[ -z "$KERO_MANIFEST" ]]; then
+        KERO_MANIFEST=$(find_manifest "$(pwd)") || KERO_MANIFEST=""
+    fi
+    
+    # Handle special flags
+    case "${1:-}" in
+        --version|-v)
+            show_logo
+            echo "kero.sh v${KERO_VERSION}"
+            exit 0
+            ;;
+        --help|-h|"")
+            cmd_help
+            exit 0
+            ;;
+    esac
+    
+    # Check for updates (except for version/help commands)
+    check_for_updates
+    
+    # Route to commands
+    local cmd="${1:-help}"
+    shift || true
+    
+    case "$cmd" in
+        init)
+            cmd_init "$@"
+            ;;
+        add)
+            cmd_add "$@"
+            ;;
+        install)
+            cmd_install "$@"
+            ;;
+        list)
+            cmd_list "$@"
+            ;;
+        check)
+            cmd_check "$@"
+            ;;
+        update)
+            cmd_update "$@"
+            ;;
+        remove|rm)
+            cmd_remove "$@"
+            ;;
+        run)
+            cmd_run "$@"
+            ;;
+        autoload)
+            cmd_autoload "$@"
+            ;;
+        show)
+            cmd_show "$@"
+            ;;
+        validate)
+            cmd_validate "$@"
+            ;;
+        outdated)
+            cmd_outdated "$@"
+            ;;
+        global)
+            cmd_global "$@"
+            ;;
+        help)
+            cmd_help "$@"
+            ;;
+        about)
+            cmd_about "$@"
+            ;;
+        *)
+            log_error "Unknown command: $cmd"
+            echo ""
+            cmd_help
+            exit 1
+            ;;
+    esac
+}
+
+# Execute main if script is run directly
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]] || [[ -z "${ZSH_VERSION:-}" ]]; then
+    main "$@"
+fi
+

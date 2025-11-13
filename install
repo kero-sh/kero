@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# kero.sh installation script
+# Compatible with macOS, Ubuntu/Debian, CentOS/RHEL, and Windows (Git Bash/WSL)
+
+set -euo pipefail
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+log_info() {
+    echo -e "${BLUE}ℹ${NC} $*" >&2
+}
+
+log_success() {
+    echo -e "${GREEN}✅${NC} $*" >&2
+}
+
+log_warn() {
+    echo -e "${YELLOW}⚠${NC} $*" >&2
+}
+
+log_error() {
+    echo -e "${RED}❌${NC} $*" >&2
+}
+
+# Detect OS
+detect_os() {
+    local os=""
+    local distro=""
+    
+    case "$(uname -s)" in
+        Darwin)
+            os="macos"
+            ;;
+        Linux)
+            os="linux"
+            if [[ -f /etc/os-release ]]; then
+                distro=$(grep "^ID=" /etc/os-release | cut -d= -f2 | tr -d '"')
+            fi
+            ;;
+        MINGW*|MSYS*)
+            os="windows"
+            ;;
+        *)
+            os="unknown"
+            ;;
+    esac
+    
+    echo "$os|$distro"
+}
+
+# Check prerequisites
+check_prerequisites() {
+    local missing=0
+    
+    if ! command -v bash >/dev/null 2>&1; then
+        log_error "bash is required but not installed"
+        missing=1
+    else
+        local bash_version=$(bash --version | head -n1 | grep -oE '[0-9]+\.[0-9]+' | head -n1 | cut -d. -f1)
+        if [[ "$bash_version" -lt 4 ]]; then
+            log_error "bash 4+ is required (found: $bash_version)"
+            missing=1
+        fi
+    fi
+    
+    if ! command -v git >/dev/null 2>&1; then
+        log_warn "git is recommended but not installed"
+    fi
+    
+    if [[ $missing -eq 1 ]]; then
+        return 1
+    fi
+    
+    return 0
+}
+
+# Get shell config file
+get_shell_config() {
+    local shell="${SHELL##*/}"
+    local os_info=$(detect_os)
+    local os="${os_info%%|*}"
+    
+    case "$shell" in
+        zsh)
+            echo "$HOME/.zshrc"
+            ;;
+        bash)
+            if [[ "$os" == "macos" ]]; then
+                if [[ -f "$HOME/.bash_profile" ]]; then
+                    echo "$HOME/.bash_profile"
+                else
+                    echo "$HOME/.bashrc"
+                fi
+            else
+                echo "$HOME/.bashrc"
+            fi
+            ;;
+        *)
+            echo "$HOME/.bashrc"
+            ;;
+    esac
+}
+
+# Main installation
+main() {
+    log_info "Installing kero.sh..."
+    
+    # Check prerequisites
+    if ! check_prerequisites; then
+        log_error "Prerequisites check failed"
+        exit 1
+    fi
+    
+    # Detect OS
+    local os_info=$(detect_os)
+    local os="${os_info%%|*}"
+    local distro="${os_info##*|}"
+    
+    log_info "Detected OS: $os"
+    if [[ -n "$distro" ]]; then
+        log_info "Detected distribution: $distro"
+    fi
+    
+    # Set installation directory
+    local kero_home="$HOME/.kero"
+    local kero_bin="$kero_home/bin"
+    
+    # Create GNU directory structure
+    mkdir -p "$kero_home/bin"
+    mkdir -p "$kero_home/lib/vendor"
+    mkdir -p "$kero_home/share"
+    mkdir -p "$kero_home/etc"
+    mkdir -p "$kero_home/var"
+    mkdir -p "$kero_home/man"
+    
+    log_info "Installing to $kero_home"
+    
+    # Download kero script
+    local kero_script="$kero_bin/kero"
+    local download_url="https://raw.githubusercontent.com/kero-sh/kero/refs/heads/main"
+    
+    log_info "Downloading kero..."
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$download_url" -o "$kero_script" || {
+            log_error "Failed to download kero"
+            exit 1
+        }
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$kero_script" "$download_url" || {
+            log_error "Failed to download kero"
+            exit 1
+        }
+    else
+        log_error "curl or wget is required to download kero"
+        exit 1
+    fi
+    
+    chmod +x "$kero_script"
+    log_success "kero installed to $kero_script"
+    
+    # Add to PATH
+    local shell_config=$(get_shell_config)
+    local path_line="export PATH=\"\$HOME/.kero/bin:\$PATH\""
+    
+    if ! grep -q ".kero/bin" "$shell_config" 2>/dev/null; then
+        log_info "Adding kero to PATH in $shell_config"
+        echo "" >> "$shell_config"
+        echo "# kero.sh" >> "$shell_config"
+        echo "$path_line" >> "$shell_config"
+        log_success "Added to $shell_config"
+    else
+        log_info "kero is already in PATH"
+    fi
+    
+    # Show completion message
+    echo ""
+    log_success "Installation complete!"
+    echo ""
+    log_info "To start using kero, run:"
+    echo "  source $shell_config"
+    echo "  kero --version"
+    echo ""
+    log_info "Or restart your terminal."
+}
+
+main "$@"
+
