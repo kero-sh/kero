@@ -32,6 +32,8 @@ MAGENTA='\033[0;35m'
 CYAN='\033[0;36m'
 NC='\033[0m' # No Color
 BOLD='\033[1m'
+FG_YELLOW='\033[33m'
+FG_GREEN='\033[32m'
 
 # ===========================================================
 # Funciones de logging
@@ -2000,39 +2002,39 @@ cmd_global() {
 }
 
 cmd_help() {
-    cat << 'EOF'
+    cat << EOF
 kero.sh - Package manager for Bash
 
-USAGE:
+${FG_YELLOW}USAGE:${NC}
     kero <command> [options]
 
-COMMANDS:
-    init [name]            Create a new manifest (kero.yml)
-    add <url|repo|path>    Add and download a dependency
-    install [--dev|--no-dev] Install all dependencies
-    install -g <package>   Install package globally
-    list                   List installed dependencies
-    check                  Show dependency tree
-    update                 Update all dependencies
-    remove <name>          Remove a dependency
-    run <script> [args]    Run a script in controlled environment
-    autoload               Generate kero.auto.inc.sh with includes
-    show [package]         Show package information
-    validate               Validate manifest
-    outdated               Show outdated packages
-    global <package>       Install package globally (alias for install -g)
-    help                   Show this help
-    about                  Show information about kero.sh
+${FG_YELLOW}COMMANDS:${NC}
+    ${FG_GREEN}init${NC} [name]            Create a new manifest (kero.yml)
+    ${FG_GREEN}add${NC} <url|repo|path>    Add and download a dependency
+    ${FG_GREEN}install${NC} [--dev|--no-dev] Install all dependencies
+    ${FG_GREEN}install${NC} -g <package>   Install package globally
+    ${FG_GREEN}list${NC}                   List installed dependencies
+    ${FG_GREEN}check${NC}                  Show dependency tree
+    ${FG_GREEN}update${NC}                 Update all dependencies
+    ${FG_GREEN}remove${NC} <name>          Remove a dependency
+    ${FG_GREEN}run${NC} <script> [args]    Run a script in controlled environment
+    ${FG_GREEN}autoload${NC}               Generate kero.auto.inc.sh with includes
+    ${FG_GREEN}show${NC} [package]         Show package information
+    ${FG_GREEN}validate${NC}               Validate manifest
+    ${FG_GREEN}outdated${NC}               Show outdated packages
+    ${FG_GREEN}global${NC} <package>       Install package globally (alias for install -g)
+    ${FG_GREEN}help${NC}                   Show this help
+    ${FG_GREEN}about${NC}                  Show information about kero.sh
 
-EXAMPLES:
-    kero init
-    kero add github.com/user/repo
-    kero add ./local/path
-    kero install
-    kero list
-    kero check
-    kero run test
-    kero autoload
+${FG_YELLOW}EXAMPLES:${NC}
+    kero ${FG_GREEN}init${NC}
+    kero ${FG_GREEN}add${NC} github.com/user/repo
+    kero ${FG_GREEN}add${NC} ./local/path
+    kero ${FG_GREEN}install${NC}
+    kero ${FG_GREEN}list${NC}
+    kero ${FG_GREEN}check${NC}
+    kero ${FG_GREEN}run${NC} test
+    kero ${FG_GREEN}autoload${NC}
 
 For more information, visit https://kero.sh
 EOF
